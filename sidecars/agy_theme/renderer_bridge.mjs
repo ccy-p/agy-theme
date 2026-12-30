@@ -235,18 +235,47 @@ export function startRendererBridge({ readPayload, readColors, updateColors, for
     }
     return applied;
   }
+  const inFlight = new Map();
+  const lastOutcomes = new Map();
+  let scanning = false;
+  function reportStatus() {
+    const active = new Set(targets.map(target => target.webSocketDebuggerUrl));
+    let count = 0;
+    for (const url of active) if (lastOutcomes.get(url) === true) count++;
+    onStatus({ count, targets: targets.length });
+  }
   async function tick() {
-    if (Date.now() >= scanAfter) {
-      targets = await scan();
-      scanAfter = Date.now() + 3500;
+    if (Date.now() >= scanAfter && !scanning) {
+      scanning = true;
+      try {
+        targets = await scan();
+        scanAfter = Date.now() + 3500;
+      } finally {
+        scanning = false;
+      }
     }
     if (stopped) return;
     const active = new Set(targets.map(target => target.webSocketDebuggerUrl));
-    const retired = await Promise.all([...sessions].filter(([url]) => !active.has(url)).map(([url, session]) => retire(url, session)));
-    if (retired.includes(false)) console.warn('[agy-theme] Renderer cleanup unconfirmed for removed targets');
-    const outcomes = await Promise.allSettled(targets.map(update));
-    const count = outcomes.filter(result => result.status === 'fulfilled' && result.value).length;
-    onStatus({ count, targets:targets.length });
+    for (const url of [...lastOutcomes.keys()]) if (!active.has(url)) lastOutcomes.delete(url);
+    const removed = [...sessions].filter(([url]) => !active.has(url));
+    if (removed.length) {
+      const retired = await Promise.all(removed.map(([url, session]) => retire(url, session)));
+      if (retired.includes(false)) console.warn('[agy-theme] Renderer cleanup unconfirmed for removed targets');
+    }
+    // Run each window independently so one stalled CDP target cannot starve healthy windows' lease heartbeats.
+    for (const target of targets) {
+      const url = target.webSocketDebuggerUrl;
+      if (inFlight.has(url) || stopped) continue;
+      const job = update(target)
+        .then(ok => { lastOutcomes.set(url, Boolean(ok)); })
+        .catch(() => { lastOutcomes.set(url, false); })
+        .finally(() => {
+          inFlight.delete(url);
+          if (!stopped) reportStatus();
+        });
+      inFlight.set(url, job);
+    }
+    reportStatus();
   }
   const startTick = () => {
     if (!polling && !stopped) polling = tick().catch(() => onStatus({ count:0, targets:0 })).finally(() => { polling = null; });
@@ -261,6 +290,7 @@ export function startRendererBridge({ readPayload, readColors, updateColors, for
     stopping = (async () => {
       try {
         await polling;
+        await Promise.allSettled([...inFlight.values()]);
       } finally {
         const results = await Promise.all([...sessions].map(([url, session]) => retire(url, session)));
         const unconfirmed = results.filter(result => !result).length;

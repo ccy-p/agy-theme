@@ -28,9 +28,18 @@ function installThemeRenderer(hash) {
   if (old?.hash === hash && !old.disposed) return true;
   if (old?.dispose() === false) return false;
   let disposed = false;
-  const bridgeLeaseMs = 15000;
+  const bridgeLeaseMs = 6000;
   let lastBridgeTouch = performance.now();
   let bridgeTimer;
+  let leaseSource = null;
+  let leaseUrlCurrent = '';
+  let leaseConnectedOnce = false;
+  let leaseProbeTimer = 0;
+  let leaseProbeAbort = null;
+  let leaseRetryTimer = 0;
+  let leaseRetryCount = 0;
+  let leaseGen = 0;
+  const LEASE_RETRY_BACKOFFS = [2000, 5000, 15000];
   let palettePrefs;
   let lastApplied = null;
   let inApply = false;
@@ -304,6 +313,120 @@ function installThemeRenderer(hash) {
   let lastPrefs = '';
   let lastConversation = '';
   const runtimes = new Set([wallpaper, palette, bubbles, glass, ambient]);
+  const closeLease = () => {
+    leaseGen++;
+    if (leaseProbeTimer) {
+      clearTimeout(leaseProbeTimer);
+      leaseProbeTimer = 0;
+    }
+    if (leaseRetryTimer) {
+      clearTimeout(leaseRetryTimer);
+      leaseRetryTimer = 0;
+    }
+    if (leaseProbeAbort) {
+      try { leaseProbeAbort.abort(); } catch {}
+      leaseProbeAbort = null;
+    }
+    if (leaseSource) {
+      leaseSource.onopen = null;
+      leaseSource.onerror = null;
+      try { leaseSource.close(); } catch {}
+      leaseSource = null;
+    }
+  };
+  const connectLease = (url, isRetry = false) => {
+    if (!url || typeof EventSource !== 'function' || disposed || globalThis.__agyThemeRenderer !== api) return;
+    if (!isRetry || url !== leaseUrlCurrent) leaseRetryCount = 0;
+    closeLease();
+    const gen = leaseGen;
+    leaseUrlCurrent = url;
+    leaseConnectedOnce = false;
+    let es;
+    try {
+      es = new EventSource(url);
+    } catch {
+      return;
+    }
+    leaseSource = es;
+    es.addEventListener?.('shutdown', () => {
+      if (leaseSource !== es || gen !== leaseGen || disposed || globalThis.__agyThemeRenderer !== api) return;
+      if (!api.dispose()) console.warn('[agy-theme] Renderer cleanup incomplete after shutdown event');
+    });
+    es.onopen = () => {
+      if (leaseSource !== es || gen !== leaseGen || disposed) return;
+      leaseConnectedOnce = true;
+      leaseRetryCount = 0;
+      if (leaseProbeTimer) { clearTimeout(leaseProbeTimer); leaseProbeTimer = 0; }
+      if (leaseRetryTimer) { clearTimeout(leaseRetryTimer); leaseRetryTimer = 0; }
+    };
+    es.onerror = () => {
+      if (leaseSource !== es || gen !== leaseGen || disposed) return;
+      const hadConnection = leaseConnectedOnce;
+      const targetUrl = leaseUrlCurrent;
+      es.onopen = null;
+      es.onerror = null;
+      try { es.close(); } catch {}
+      leaseSource = null;
+      if (!hadConnection) {
+        // Initial SSE failure may be transient or policy-blocked: never dispose, retry boundedly.
+        if (leaseRetryCount < LEASE_RETRY_BACKOFFS.length) {
+          const delay = LEASE_RETRY_BACKOFFS[leaseRetryCount++];
+          leaseRetryTimer = setTimeout(() => {
+            leaseRetryTimer = 0;
+            if (!disposed && gen === leaseGen && globalThis.__agyThemeRenderer === api) {
+              connectLease(targetUrl, true);
+            }
+          }, delay);
+        }
+        return;
+      }
+      const droppedAt = performance.now();
+      if (leaseProbeTimer) clearTimeout(leaseProbeTimer);
+      leaseProbeTimer = setTimeout(() => {
+        leaseProbeTimer = 0;
+        if (disposed || gen !== leaseGen || globalThis.__agyThemeRenderer !== api) return;
+        if (lastBridgeTouch > droppedAt) {
+          connectLease(targetUrl, true);
+          return;
+        }
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        leaseProbeAbort = ctrl;
+        const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 500) : 0;
+        const handleAmbiguous = () => {
+          if (disposed || gen !== leaseGen || globalThis.__agyThemeRenderer !== api) return;
+          // Ambiguous timeout/stall: wait past one full 950ms heartbeat before deciding, leaving final call to 6s watchdog.
+          const remaining = Math.max(0, 1200 - (performance.now() - droppedAt));
+          leaseProbeTimer = setTimeout(() => {
+            leaseProbeTimer = 0;
+            if (disposed || gen !== leaseGen || globalThis.__agyThemeRenderer !== api) return;
+            if (lastBridgeTouch > droppedAt) connectLease(targetUrl, true);
+          }, remaining);
+        };
+        fetch(targetUrl, { method: 'HEAD', cache: 'no-store', ...(ctrl ? { signal: ctrl.signal } : {}) })
+          .then(res => {
+            if (abortTimer) clearTimeout(abortTimer);
+            if (leaseProbeAbort === ctrl) leaseProbeAbort = null;
+            if (disposed || gen !== leaseGen || globalThis.__agyThemeRenderer !== api) return;
+            if (res.ok || lastBridgeTouch > droppedAt) {
+              connectLease(targetUrl, true);
+            } else {
+              handleAmbiguous();
+            }
+          })
+          .catch(() => {
+            if (abortTimer) clearTimeout(abortTimer);
+            if (leaseProbeAbort === ctrl) leaseProbeAbort = null;
+            if (disposed || gen !== leaseGen || globalThis.__agyThemeRenderer !== api) return;
+            if (lastBridgeTouch > droppedAt) {
+              connectLease(targetUrl, true);
+            } else {
+              // Fetch rejection cannot distinguish refusal from browser policy or a transient network failure.
+              handleAmbiguous();
+            }
+          });
+      }, 250);
+    };
+  };
   const api = {
     hash,
     get disposed() { return disposed; },
@@ -329,7 +452,7 @@ function installThemeRenderer(hash) {
         wallpaper: wallpaper.state(), palette: palette.state(), batterySupported: typeof navigator.getBattery === 'function', saver: api.saver };
     },
     saver: matchMedia('(prefers-reduced-motion: reduce)').matches,
-    apply({ prefs, conversationId, colors, media, view, sig, avatars, avatarSig, expectedInstance, expectedViewRevision, expectedLegacyWallpaper }) {
+    apply({ prefs, conversationId, colors, media, view, sig, avatars, avatarSig, leaseUrl, expectedInstance, expectedViewRevision, expectedLegacyWallpaper }) {
       if (disposed) return false;
       const { view: chatView, welcomeStage, surface: active } = observeView();
       const id = chatView?.getAttribute('data-cascade-id') || '';
@@ -338,6 +461,11 @@ function installThemeRenderer(hash) {
           (expectedInstance !== undefined && expectedInstance !== instanceId) ||
           (expectedViewRevision !== undefined && expectedViewRevision !== viewRevision) ||
           (expectedLegacyWallpaper !== undefined && expectedLegacyWallpaper !== legacyLayer)) return false;
+      if (leaseUrl && leaseUrl !== leaseUrlCurrent) {
+        connectLease(leaseUrl, false);
+      } else if (leaseUrl && !leaseSource && !leaseProbeTimer && !leaseProbeAbort && !leaseRetryTimer && leaseRetryCount < LEASE_RETRY_BACKOFFS.length) {
+        connectLease(leaseUrl, true);
+      }
       palettePrefs = prefs;
       lastApplied = { prefs, id, colors };
       inApply = true;
@@ -403,6 +531,7 @@ function installThemeRenderer(hash) {
       cancelRecovery();
       stopSurfaceObservers();
       syncWelcomeMarks(null, false);
+      closeLease();
       clearTimeout(bridgeTimer);
       clearInterval(api.batteryCleanup);
       for (const runtime of runtimes) {

@@ -1,4 +1,4 @@
-"""Browser regression suite for agy-theme v1.9.1 (WebWallGL)."""
+"""Browser regression suite for agy-theme v1.9.2 (WebWallGL)."""
 import json
 import subprocess
 from io import BytesIO
@@ -86,6 +86,8 @@ def test_navigation_and_streaming(browser, bundles):
       window.__mkChat('11111111-1111-1111-1111-111111111111', 60);
     }""")
     page.evaluate(bundles["rendererCode"])
+    # Simulate the real renderer_bridge 950ms lease heartbeat during multi-second scenarios.
+    page.evaluate("() => { window.__testHb = setInterval(() => globalThis.__agyThemeRenderer?.touchBridge?.(), 950); }")
     page.evaluate(r"""() => {
       const mkUrl = color => {
         const c = document.createElement('canvas'); c.width = 640; c.height = 360;
@@ -651,6 +653,8 @@ def test_mask_clip_fixed_controls(browser, bundles):
         </div>
       </section></body>""")
     page.evaluate(bundles["rendererCode"])
+    # Simulate the real renderer_bridge 950ms lease heartbeat during multi-second scenarios.
+    page.evaluate("() => { window.__testHb = setInterval(() => globalThis.__agyThemeRenderer?.touchBridge?.(), 950); }")
     page.evaluate("""() => {
       window.__fixedClicks = 0;
       document.getElementById('fixed-out').onclick = () => { window.__fixedClicks++; };
@@ -679,6 +683,175 @@ def test_mask_clip_fixed_controls(browser, bundles):
     assert px_out[0] > 230 and px_out[1] < 30, f"fixed-out not red: {px_out}"
     assert px_mid == (255, 255, 255) and px_above[0] < px_mid[0] and px_bot[0] < px_above[0], f"bottom fade missing: mid={px_mid}, above={px_above}, bot={px_bot}"
     return {"px_out": px_out, "px_above": px_above, "px_bot": px_bot, "clicks": clicks, **info}
+
+
+def test_sse_instant_disable(browser, bundles):
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    sockets = []
+    lease_connections = {}
+    state = {"fail_mode": True, "hang_head": False, "stop_sse": False, "shutdown_evt": False, "req_count": 0}
+    class LeaseHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def handle(self):
+            try:
+                super().handle()
+            except ConnectionError:
+                pass
+        def log_message(self, format, *args):
+            pass
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            self.end_headers()
+        def do_HEAD(self):
+            if state["hang_head"]:
+                time.sleep(1.2)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        def do_GET(self):
+            if self.path == "/c/c-sse":
+                body = b"<!doctype html><body><div data-main-content-body='true'><div data-testid='conversation-view' data-cascade-id='c-sse'><div data-testid='agent-input-box'></div></div></div></body>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            state["req_count"] += 1
+            if state["fail_mode"] and self.path == "/lease/retry":
+                self.send_response(503)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(b":ok\n\n")
+            self.wfile.flush()
+            sockets.append(self.connection)
+            lease_connections[self.path] = self.connection
+            self.close_connection = True
+            try:
+                while not state["stop_sse"]:
+                    if state["shutdown_evt"] and self.path == "/lease/shutdown":
+                        self.wfile.write(b"event: shutdown\ndata: bye\n\n")
+                        self.wfile.flush()
+                        return
+                    time.sleep(0.05)
+            except Exception:
+                pass
+
+    sse_server = ThreadingHTTPServer(("127.0.0.1", 0), LeaseHandler)
+    sse_server.daemon_threads = True
+    port = sse_server.server_address[1]
+    threading.Thread(target=sse_server.serve_forever, daemon=True).start()
+
+    def apply_lease(pg, url):
+        return pg.evaluate("""(opts) => {
+          const r = globalThis.__agyThemeRenderer;
+          const st = r.state();
+          return r.apply({
+            prefs: opts.defaults, conversationId: 'c-sse', colors: {}, media: null, view: null, sig: '',
+            leaseUrl: opts.url, expectedInstance: st.instanceId, expectedViewRevision: st.viewRevision, expectedLegacyWallpaper: st.legacyWallpaper,
+          });
+        }""", {"defaults": bundles["defaults"], "url": url})
+
+    # 1. Transient initial 503 failure -> stays alive, then auto-retries & connects when 200 resumes.
+    page = browser.new_page(viewport={"width": 1000, "height": 700})
+    page.goto(f"http://127.0.0.1:{port}/c/c-sse")
+    page.evaluate(bundles["rendererCode"])
+    assert apply_lease(page, f"http://127.0.0.1:{port}/lease/retry") is True
+    page.wait_for_timeout(400)
+    assert page.evaluate("() => Boolean(globalThis.__agyThemeRenderer)"), "Initial failed SSE must not dispose renderer"
+    state["fail_mode"] = False
+    page.wait_for_timeout(2400)
+    assert len(sockets) >= 1, "Expected initial failed SSE to reconnect automatically on bounded retry"
+
+    # 2. Transient SSE drop + slow HEAD timeout while healthy 950ms heartbeat continues -> MUST stay alive!
+    page.evaluate("() => { window.__hb = setInterval(() => globalThis.__agyThemeRenderer?.touchBridge?.(), 950); }")
+    state["hang_head"] = True
+    for s in list(sockets):
+        try:
+            s.shutdown(2)
+            s.close()
+        except Exception:
+            pass
+    sockets.clear()
+    page.wait_for_timeout(1600)
+    assert page.evaluate("() => Boolean(globalThis.__agyThemeRenderer)"), "Ambiguous HEAD timeout with healthy heartbeat must NOT dispose renderer"
+    state["hang_head"] = False
+    # A browser network/policy rejection is also ambiguous, even when returned immediately.
+    page.evaluate("""() => {
+      const fetchOriginal = window.fetch.bind(window);
+      window.__rejectedHeads = 0;
+      window.fetch = (url, opts) => {
+        if (opts?.method === 'HEAD' && String(url).endsWith('/lease/generic-error')) {
+          window.__rejectedHeads++;
+          return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        return fetchOriginal(url, opts);
+      };
+    }""")
+    assert apply_lease(page, f"http://127.0.0.1:{port}/lease/generic-error") is True
+    page.wait_for_timeout(200)
+    page.evaluate("() => { clearInterval(window.__hb); globalThis.__agyThemeRenderer.touchBridge(); }")
+    rejected_conn = lease_connections["/lease/generic-error"]
+    rejected_conn.shutdown(2)
+    rejected_conn.close()
+    page.wait_for_function("() => window.__rejectedHeads > 0", timeout=3000)
+    page.wait_for_timeout(75)
+    assert page.evaluate("() => Boolean(globalThis.__agyThemeRenderer)")
+    page.evaluate("() => globalThis.__agyThemeRenderer.touchBridge()")
+
+    # 3. Explicit shutdown event disposes promptly (< 600ms).
+    assert apply_lease(page, f"http://127.0.0.1:{port}/lease/shutdown") is True
+    page.wait_for_timeout(200)
+    t_shut = time.monotonic()
+    state["shutdown_evt"] = True
+    page.wait_for_function("() => !globalThis.__agyThemeRenderer", timeout=800)
+    shutdown_ms = round((time.monotonic() - t_shut) * 1000)
+
+    # 4. An abrupt drop has no shutdown event. The 6s watchdog releases the layer.
+    page.evaluate(bundles["rendererCode"])
+    assert apply_lease(page, f"http://127.0.0.1:{port}/lease/ok") is True
+    page.wait_for_timeout(200)
+    t0 = time.monotonic()
+    state["stop_sse"] = True
+    for s in list(sockets):
+        try:
+            s.shutdown(2)
+            s.close()
+        except Exception:
+            pass
+    sse_server.shutdown()
+    sse_server.server_close()
+    page.wait_for_function("() => !globalThis.__agyThemeRenderer", timeout=6600)
+    elapsed_ms = round((time.monotonic() - t0) * 1000)
+    assert 4000 <= elapsed_ms <= 6600, elapsed_ms
+    page.close()
+    return {
+        "initialFailKeptAlive": True,
+        "initialFailReconnected": True,
+        "transientTimeoutKeptAlive": True,
+        "transientFetchErrorKeptAlive": True,
+        "shutdownEventMs": shutdown_ms,
+        "disposedAfterDropMs": elapsed_ms,
+    }
 
 
 def test_sidebar_dialogs_and_layout(browser, bundles):
@@ -720,12 +893,57 @@ def test_sidebar_dialogs_and_layout(browser, bundles):
             }}
           }} else if (url === '/api/avatar') {{
             data = {{ user: '', ai: '', sig: '', activePairId: '', pairs: window.__mockState.pairs }};
+          }} else if (url === '/api/update') {{
+            if (body.action === 'check') {{
+              data = window.__mockState.updateResp || {{ ok: true, currentVersion: '1.9.2', latestVersion: '1.9.2', hasUpdate: false }};
+            }} else if (body.action === 'apply') {{
+              data = window.__mockState.applyResp || {{ ok: true, previousVersion: '1.9.2', updatedVersion: '1.9.3', tagName: 'v1.9.3', restartRequired: true }};
+            }}
           }}
           return new Response(JSON.stringify(data), {{ status: 200, headers: {{ 'Content-Type': 'application/json' }} }});
         }}
       }};
     """)
     page.goto("http://127.0.0.1:49889/")
+    assert page.locator("#plugin-version").inner_text().strip() == "v1.9.2"
+    page.locator("#check-update-btn").click()
+    page.wait_for_timeout(120)
+    assert not page.locator("#update-modal").evaluate("el => el.open")
+    assert "已是最新版" in page.locator("#status").inner_text()
+
+    page.evaluate(r"""() => {
+      window.__mockState.updateResp = {
+        ok: true, currentVersion: '1.9.2', latestVersion: '1.9.3', hasUpdate: true,
+        tagName: 'v1.9.3', title: 'agy-theme v1.9.3', publishedAt: '2026-12-30T04:00:00Z',
+        htmlUrl: 'https://github.com/ccy-p/agy-theme/releases/tag/v1.9.3',
+        notes: '### 更新内容\n- <script>alert(1)</script> 安全测试\n- 更快停用恢复',
+      };
+    }""")
+    page.locator("#check-update-btn").click()
+    page.wait_for_timeout(120)
+    assert page.locator("#update-modal").evaluate("el => el.open")
+    assert page.locator("#update-notes").get_attribute("tabindex") == "0"
+    assert page.locator("#update-progress").get_attribute("aria-live") == "polite"
+    assert page.locator("#update-notes script").count() == 0, "Release notes must not inject script elements"
+    assert "<script>alert(1)</script>" in page.locator("#update-notes").inner_text()
+    # Test honest manual-recovery message on rollback_incomplete
+    page.evaluate("""() => {
+      window.__mockState.applyResp = {
+        error: 'rollback_incomplete', needsManualRecovery: true, rolledBack: false, backupDir: 'C:/bak/prev-1.9.2'
+      };
+    }""")
+    page.locator("#update-apply").click()
+    page.wait_for_timeout(120)
+    err_txt = page.locator("#update-error").inner_text()
+    assert "手动从备份目录恢复" in err_txt and "C:/bak/prev-1.9.2" in err_txt and "已自动保留原版本" not in err_txt, err_txt
+    # Then test successful update
+    page.evaluate("() => { window.__mockState.applyResp = null; }")
+    page.locator("#update-apply").click()
+    page.wait_for_timeout(120)
+    assert "重启或重载 Antigravity" in page.locator("#update-progress").inner_text()
+    page.locator("#update-close").click()
+    assert not page.locator("#update-modal").evaluate("el => el.open")
+
     page.wait_for_selector(".pv-wp-tile .pv-wp-del", state="attached", timeout=5000)
     page.locator(".pv-wp-tile .pv-wp-del").first.click(force=True)
     assert page.locator("#wallpaper-remove").evaluate("el => el.open")
@@ -767,6 +985,7 @@ def main():
             "bundleHash": bundles["hash"],
             "navigation_and_streaming": test_navigation_and_streaming(browser, bundles),
             "mask_clip_fixed_controls": test_mask_clip_fixed_controls(browser, bundles),
+            "sse_instant_disable": test_sse_instant_disable(browser, bundles),
             "sidebar_dialogs_and_layout": test_sidebar_dialogs_and_layout(browser, bundles),
         }
         browser.close()

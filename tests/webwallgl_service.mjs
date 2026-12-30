@@ -1,4 +1,4 @@
-// Regression suite for agy-theme v1.9.1 (WebWallGL).
+// Regression suite for agy-theme v1.9.2 (WebWallGL).
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,6 +19,10 @@ const { extractProjectControls } = await import(new URL('../sidecars/agy_theme/s
 const { normalizeSettings, validateSettings } = await import(new URL('../sidecars/agy_theme/settings.mjs', import.meta.url));
 const { createSceneAudioRuntime } = await import(new URL('../sidecars/agy_theme/scene/audio-runtime.mjs', import.meta.url));
 const { mountSceneCanvas } = await import(new URL('../sidecars/agy_theme/scene/scene-runtime.mjs', import.meta.url));
+const { createVideoMediaServer } = await import(new URL('../sidecars/agy_theme/video_server.mjs', import.meta.url));
+const { compareSemver, createUpdater, extractZipSafely, isAllowedGitHubUrl } = await import(new URL('../sidecars/agy_theme/updater.mjs', import.meta.url));
+const { createServer: createHttpServer } = await import('node:http');
+const { deflateRawSync } = await import('node:zlib');
 
 const bundle = buildRendererBundle();
 const sidebarHtml = buildSidebar();
@@ -442,6 +446,418 @@ try {
   await test('sidebar source contains no native modal calls', () => {
     const src = readFileSync(join(modDir, 'sidebar.mjs'), 'utf8');
     assert.doesNotMatch(src, /\b(?:window\.)?(?:confirm|alert|prompt)\s*\(/);
+  });
+
+  // 10. video_server /lease/<token> SSE endpoint & clean shutdown
+  await test('video_server /lease SSE returns 200 stream, rejects bad token, closes on stop()', async () => {
+    const srv = createVideoMediaServer();
+    const leaseUrl = await srv.getLeaseUrl();
+    assert.ok(leaseUrl.includes('/lease/'), 'Expected lease URL');
+    const badUrl = leaseUrl.replace(/\/lease\/[a-f0-9]+$/, '/lease/' + '0'.repeat(48));
+    const badRes = await fetch(badUrl);
+    assert.equal(badRes.status, 403);
+    const headRes = await fetch(leaseUrl, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.match(headRes.headers.get('content-type') || '', /text\/event-stream/i);
+    const ctrl = new AbortController();
+    const sseRes = await fetch(leaseUrl, { signal: ctrl.signal });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/i);
+    const reader = sseRes.body.getReader();
+    const first = await reader.read();
+    const chunkText = Buffer.from(first.value || []).toString('utf8');
+    assert.ok(chunkText.includes(':ok'), `Expected :ok keepalive, got ${JSON.stringify(chunkText)}`);
+    // The real lease server notifies clients before the rest of shutdown drains.
+    const t0 = performance.now();
+    srv.endLeases();
+    const next = await reader.read();
+    assert.match(Buffer.from(next.value).toString(), /event: shutdown/);
+    assert.equal((await reader.read()).done, true);
+    assert.ok(performance.now() - t0 < 1000, 'SSE client did not close on shutdown');
+    assert.equal(await srv.getLeaseUrl(), '');
+    srv.stop();
+    ctrl.abort();
+  });
+
+  // 11. updater.mjs full-tree bootability, strict ZIP/URL checks, fault-injection rollback
+  await test('updater validates full tree, blocks bad ZIP/ports/versions, handles transactional rollback', async () => {
+    const fsMod = await import('node:fs');
+    assert.equal(compareSemver('1.9.2', '1.9.1'), 1);
+    assert.equal(compareSemver('v1.10.0', '1.9.9'), 1);
+    assert.equal(compareSemver('1.9.2', '1.9.2'), 0);
+    assert.equal(compareSemver('1.9.1', '1.9.2'), -1);
+    assert.equal(isAllowedGitHubUrl('https://api.github.com/repos/ccy-p/agy-theme/releases/latest'), true);
+    assert.equal(isAllowedGitHubUrl('https://api.github.com:8443/repos/ccy-p/agy-theme/releases/latest'), false);
+    assert.equal(isAllowedGitHubUrl('https://evil.example.com/repos/ccy-p/agy-theme/releases/latest'), false);
+    assert.equal(isAllowedGitHubUrl('https://api.github.com/repos/other/repo/releases/latest'), false);
+
+    const crcTable = new Uint32Array(256).map((_, n) => {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      return c >>> 0;
+    });
+    const crc32 = buf => {
+      let c = 0xffffffff;
+      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const buildZip = (files, { flags = 0, badCrc = false } = {}) => {
+      const locals = [];
+      const centrals = [];
+      let offset = 0;
+      for (const [name, content, useDeflate = true] of files) {
+        const nameBuf = Buffer.from(name, 'utf8');
+        const raw = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+        const comp = useDeflate ? deflateRawSync(raw) : raw;
+        const method = useDeflate ? 8 : 0;
+        const crc = badCrc ? (crc32(raw) ^ 0xff) >>> 0 : crc32(raw);
+        const lh = Buffer.alloc(30);
+        lh.writeUInt32LE(0x04034b50, 0);
+        lh.writeUInt16LE(20, 4);
+        lh.writeUInt16LE(flags, 6);
+        lh.writeUInt16LE(method, 8);
+        lh.writeUInt32LE(crc, 14);
+        lh.writeUInt32LE(comp.length, 18);
+        lh.writeUInt32LE(raw.length, 22);
+        lh.writeUInt16LE(nameBuf.length, 26);
+        locals.push(lh, nameBuf, comp);
+        const cd = Buffer.alloc(46);
+        cd.writeUInt32LE(0x02014b50, 0);
+        cd.writeUInt16LE(20, 4);
+        cd.writeUInt16LE(20, 6);
+        cd.writeUInt16LE(flags, 8);
+        cd.writeUInt16LE(method, 10);
+        cd.writeUInt32LE(crc, 16);
+        cd.writeUInt32LE(comp.length, 20);
+        cd.writeUInt32LE(raw.length, 24);
+        cd.writeUInt16LE(nameBuf.length, 28);
+        cd.writeUInt32LE(offset, 42);
+        centrals.push(cd, nameBuf);
+        offset += lh.length + nameBuf.length + comp.length;
+      }
+      const cdBuf = Buffer.concat(centrals);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(files.length, 8);
+      eocd.writeUInt16LE(files.length, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([...locals, cdBuf, eocd]);
+    };
+
+    // Strict ZIP negative cases
+    assert.throws(() => extractZipSafely(buildZip([['ccy-p-agy-theme-abc/../escape.txt', 'bad']]), join(dir, 'z1')), /Unsafe ZIP/);
+    assert.throws(() => extractZipSafely(buildZip([['root/a.txt', '1'], ['root/A.txt', '2']]), join(dir, 'z2')), /case-colliding/);
+    assert.throws(() => extractZipSafely(buildZip([['root/CON.txt', 'bad']]), join(dir, 'z3')), /Unsafe ZIP/);
+    assert.throws(() => extractZipSafely(buildZip([['root/ok.txt', 'hi']], { badCrc: true }), join(dir, 'z4')), /CRC-32/);
+    assert.throws(() => extractZipSafely(buildZip([['root/enc.txt', 'hi']], { flags: 1 }), join(dir, 'z5')), /Encrypted/);
+
+    // Build complete real plugin tree entries from active pluginRoot (skip repo-only metadata)
+    const SKIP_TOP = new Set(['.git', 'tests', 'node_modules', '__pycache__', '.gitignore', '.gitattributes']);
+    const collectTree = (base, cur = base, out = []) => {
+      for (const e of readdirSync(cur, { withFileTypes: true })) {
+        if (cur === base && SKIP_TOP.has(e.name)) continue;
+        const full = join(cur, e.name);
+        if (e.isDirectory()) collectTree(base, full, out);
+        else out.push([full.slice(base.length + 1).replace(/\\/g, '/'), readFileSync(full)]);
+      }
+      return out;
+    };
+    const baseEntries = collectTree(pluginRoot);
+    const makeReleaseZip = ({ version, omit } = {}) => {
+      const entries = [];
+      for (const [rel, buf] of baseEntries) {
+        if (omit && rel === omit) continue;
+        if (rel === 'plugin.json') {
+          const pkg = JSON.parse(buf.toString('utf8'));
+          pkg.version = version;
+          entries.push([`ccy-p-agy-theme-r/${rel}`, JSON.stringify(pkg)]);
+        } else if (rel === 'sidecars/agy_theme/vendor/webwallgl.global.min.js') {
+          entries.push([`ccy-p-agy-theme-r/${rel}`, Buffer.concat([buf, Buffer.from('\n')]), false]);
+        } else {
+          entries.push([`ccy-p-agy-theme-r/${rel}`, buf, false]);
+        }
+      }
+      return buildZip(entries);
+    };
+
+    const valid193Zip = makeReleaseZip({ version: '1.9.3' });
+    const wrongVerZip = makeReleaseZip({ version: '1.9.4' });
+    const missingVendorZip = makeReleaseZip({ version: '1.9.3', omit: 'sidecars/agy_theme/vendor/webwallgl.global.min.js' });
+    let activeZip = valid193Zip;
+    let releaseTag = 'v1.9.2';
+
+    const mockServer = createHttpServer((req, res) => {
+      const port = mockServer.address().port;
+      if (req.url === '/latest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          tag_name: releaseTag,
+          name: `agy-theme ${releaseTag}`,
+          published_at: '2026-12-30T03:00:00Z',
+          html_url: `https://github.com/ccy-p/agy-theme/releases/tag/${releaseTag}`,
+          zipball_url: `http://127.0.0.1:${port}/zipball`,
+          body: '### 新特性\n- 修复停用延迟',
+        }));
+        return;
+      }
+      if (req.url === '/zipball') {
+        res.writeHead(200, { 'Content-Type': 'application/zip' });
+        res.end(activeZip);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise(r => mockServer.listen(0, '127.0.0.1', r));
+    try {
+      const port = mockServer.address().port;
+      const seedFakeInstall = name => {
+        const fakePlugin = join(dir, `fp-${name}`);
+        const fakeData = join(dir, `fd-${name}`);
+        mkdirSync(fakePlugin, { recursive: true });
+        mkdirSync(fakeData, { recursive: true });
+        for (const [rel, buf] of baseEntries) {
+          const dst = join(fakePlugin, ...rel.split('/'));
+          mkdirSync(join(dst, '..'), { recursive: true });
+          writeFileSync(dst, buf);
+        }
+        writeFileSync(join(fakeData, 'settings.json'), '{"keepMe":true}');
+        return { fakePlugin, fakeData };
+      };
+
+      // (a) Up-to-date check
+      const instA = seedFakeInstall('ok');
+      const uOk = createUpdater({ pluginRoot: instA.fakePlugin, dataDirectory: instA.fakeData, apiUrl: `http://127.0.0.1:${port}/latest`, allowLoopback: true });
+      const sameRes = await uOk.checkForUpdate();
+      assert.equal(sameRes.ok, true);
+      assert.equal(sameRes.hasUpdate, false);
+
+      // (b) Version/tag mismatch (v1.9.3 tag vs 1.9.4 manifest) -> rejected, live untouched
+      releaseTag = 'v1.9.3';
+      activeZip = wrongVerZip;
+      const badVer = await uOk.applyUpdate({ expectedTag: 'v1.9.3' });
+      assert.equal(badVer.error, 'invalid_zip');
+      assert.equal(JSON.parse(readFileSync(join(instA.fakePlugin, 'plugin.json'), 'utf8')).version, '1.9.2');
+
+      // (c) Missing required vendor file -> rejected, live untouched
+      activeZip = missingVendorZip;
+      const missRes = await uOk.applyUpdate({ expectedTag: 'v1.9.3' });
+      assert.equal(missRes.error, 'invalid_zip');
+      assert.ok(existsSync(join(instA.fakePlugin, 'sidecars/agy_theme/vendor/webwallgl.global.min.js')));
+
+      // (d) Happy path with full tree + syntax-only staging verification
+      activeZip = valid193Zip;
+      const applied = await uOk.applyUpdate({ expectedTag: 'v1.9.3' });
+      assert.equal(applied.ok, true);
+      assert.equal(applied.updatedVersion, '1.9.3');
+      assert.equal(JSON.parse(readFileSync(join(instA.fakePlugin, 'plugin.json'), 'utf8')).version, '1.9.3');
+      assert.equal(JSON.parse(readFileSync(join(applied.backupDir, 'plugin.json'), 'utf8')).version, '1.9.2');
+      assert.equal(readFileSync(join(instA.fakeData, 'settings.json'), 'utf8'), '{"keepMe":true}');
+
+      // (e) Fault injection: backup failure -> backup_failed, live untouched
+      const instB = seedFakeInstall('bakfail');
+      const uBakFail = createUpdater({
+        pluginRoot: instB.fakePlugin, dataDirectory: instB.fakeData,
+        apiUrl: `http://127.0.0.1:${port}/latest`, allowLoopback: true,
+        fsOps: { ...fsMod, cpSync: () => { throw new Error('disk full'); } },
+      });
+      const rBak = await uBakFail.applyUpdate({ expectedTag: 'v1.9.3' });
+      assert.equal(rBak.error, 'backup_failed');
+      assert.equal(rBak.rolledBack, true);
+      assert.equal(JSON.parse(readFileSync(join(instB.fakePlugin, 'plugin.json'), 'utf8')).version, '1.9.2');
+
+      // (f) Fault injection: mid-swap failure -> rolledBack true, all old entries restored
+      const instC = seedFakeInstall('swapfail');
+      let renameCalls = 0;
+      const uSwapFail = createUpdater({
+        pluginRoot: instC.fakePlugin, dataDirectory: instC.fakeData,
+        apiUrl: `http://127.0.0.1:${port}/latest`, allowLoopback: true,
+        fsOps: {
+          ...fsMod,
+          renameSync: (from, to) => {
+            renameCalls++;
+            if (renameCalls === 3) throw new Error('injected mid-swap error');
+            return fsMod.renameSync(from, to);
+          },
+        },
+      });
+      const rSwap = await uSwapFail.applyUpdate({ expectedTag: 'v1.9.3' });
+      assert.equal(rSwap.error, 'apply_failed');
+      assert.equal(rSwap.rolledBack, true);
+      assert.equal(rSwap.needsManualRecovery, false);
+      assert.equal(JSON.parse(readFileSync(join(instC.fakePlugin, 'plugin.json'), 'utf8')).version, '1.9.2');
+      assert.ok(existsSync(join(instC.fakePlugin, 'sidecars/agy_theme/vendor/webwallgl.global.min.js')));
+
+      // (g) Fault injection: mid-swap + rollback failure -> needsManualRecovery true with backupDir
+      const instD = seedFakeInstall('rbfail');
+      const uRbFail = createUpdater({
+        pluginRoot: instD.fakePlugin, dataDirectory: instD.fakeData,
+        apiUrl: `http://127.0.0.1:${port}/latest`, allowLoopback: true,
+        fsOps: {
+          ...fsMod,
+          renameSync: (from, to) => {
+            // Fail publishing the vendor directory and restoring its held copy.
+            if (String(to).endsWith('vendor') && !String(to).includes('.agy-update-old-')) {
+              throw new Error('locked dir');
+            }
+            return fsMod.renameSync(from, to);
+          },
+          cpSync: (from, to, opts) => {
+            if (String(from).includes('update-backups')) throw new Error('backup read locked');
+            return fsMod.cpSync(from, to, opts);
+          },
+        },
+      });
+      const rRb = await uRbFail.applyUpdate({ expectedTag: 'v1.9.3' });
+      assert.equal(rRb.error, 'rollback_incomplete');
+      assert.equal(rRb.needsManualRecovery, true);
+      assert.equal(rRb.rolledBack, false);
+      assert.ok(rRb.backupDir && existsSync(rRb.backupDir), 'Expected valid backupDir on incomplete rollback');
+      assert.equal((await uRbFail.applyUpdate({ expectedTag: 'v1.9.3' })).error, 'rollback_incomplete');
+
+      // A process exit skips JS catch/finally. Launch the same bootstrap used by Antigravity.
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const { pathToFileURL } = await import('node:url');
+      const runNode = promisify(execFile);
+      for (const commit of [false, true]) {
+        const inst = seedFakeInstall(`interrupted-${commit}`);
+        const profile = join(inst.fakeData, 'profile');
+        const data = join(profile, '.gemini', 'config', 'agy-theme');
+        const updaterPath = pathToFileURL(join(inst.fakePlugin, 'sidecars/agy_theme/updater.mjs')).href;
+        const opts = { pluginRoot: inst.fakePlugin, dataDirectory: data, allowLoopback: true,
+          apiUrl: `http://127.0.0.1:${port}/latest` };
+        const crash = `import * as fs from 'node:fs';
+          import { createUpdater } from ${JSON.stringify(updaterPath)};
+          const commit = ${commit};
+          const fsOps = { ...fs,
+            renameSync(from, to) {
+              fs.renameSync(from, to);
+              if (!fs.existsSync(${JSON.stringify(join(inst.fakePlugin, 'plugin.json'))})) process.exit(93);
+              if (!commit && to.endsWith('vendor') && to.includes('.agy-update-old-')) process.exit(91);
+            },
+            rmSync(file, opts) {
+              if (commit && file.endsWith('active-tx.json')) process.exit(91);
+              fs.rmSync(file, opts);
+            }
+          };
+          await createUpdater({...${JSON.stringify(opts)}, fsOps}).applyUpdate({expectedTag: 'v1.9.3'});`;
+        await assert.rejects(runNode(process.execPath, ['--input-type=module', '-e', crash], { timeout: 20000 }),
+          error => error.code === 91);
+        const marker = join(data, 'update-backups', 'active-tx.json');
+        assert.ok(existsSync(marker));
+        const sidecarDir = join(inst.fakePlugin, 'sidecars/agy_theme');
+        assert.equal(existsSync(join(sidecarDir, 'vendor')), commit);
+        const env = { ...process.env, HOME: profile, USERPROFILE: profile };
+        delete env.ANTIGRAVITY_LS_ADDRESS;
+        delete env.ANTIGRAVITY_SIDECAR_WEB_PORT;
+        await runNode(process.execPath, [join(sidecarDir, 'bootstrap.cjs')], { env, timeout: 10000 });
+        assert.equal(existsSync(marker), false);
+        assert.equal(JSON.parse(readFileSync(join(inst.fakePlugin, 'plugin.json'), 'utf8')).version,
+          commit ? '1.9.3' : '1.9.2');
+        const oldVendor = readFileSync(join(pluginRoot, 'sidecars/agy_theme/vendor/webwallgl.global.min.js'));
+        assert.deepEqual(readFileSync(join(sidecarDir, 'vendor/webwallgl.global.min.js')),
+          commit ? Buffer.concat([oldVendor, Buffer.from('\n')]) : oldVendor);
+      }
+    } finally {
+      mockServer.closeAllConnections?.();
+      await new Promise(r => mockServer.close(r));
+    }
+  });
+
+  // 12. renderer_bridge isolates stalled target so healthy window keeps receiving touchBridge()
+  await test('renderer_bridge isolates stalled CDP target from healthy window heartbeat', async () => {
+    const { startRendererBridge } = await import(new URL('../sidecars/agy_theme/renderer_bridge.mjs', import.meta.url));
+    const http = await import('node:http');
+    const crypto = await import('node:crypto');
+    const sockets = new Set();
+    let healthyTouches = 0;
+    const timersToClear = new Set();
+    const wsServer = http.createServer((req, res) => {
+      const p = wsServer.address().port;
+      if (req.url === '/json/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([
+          { type: 'page', id: 'slow', url: 'http://127.0.0.1:4444/', webSocketDebuggerUrl: `ws://127.0.0.1:${p}/devtools/page/slow` },
+          { type: 'page', id: 'fast', url: 'http://127.0.0.1:4444/', webSocketDebuggerUrl: `ws://127.0.0.1:${p}/devtools/page/fast` },
+        ]));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    wsServer.on('upgrade', (req, socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      const isSlow = req.url.endsWith('/slow');
+      const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+      const send = obj => {
+        if (socket.destroyed) return;
+        const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+        let hdr;
+        if (payload.length < 126) hdr = Buffer.from([0x81, payload.length]);
+        else { hdr = Buffer.alloc(4); hdr[0] = 0x81; hdr[1] = 126; hdr.writeUInt16BE(payload.length, 2); }
+        socket.write(Buffer.concat([hdr, payload]));
+      };
+      let buf = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          let len = buf[1] & 0x7f; let off = 2;
+          if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+          else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+          if (buf.length < off + 4 + len) return;
+          const mask = buf.subarray(off, off + 4);
+          const data = Buffer.from(buf.subarray(off + 4, off + 4 + len));
+          for (let i = 0; i < data.length; i++) data[i] ^= mask[i % 4];
+          buf = buf.subarray(off + 4 + len);
+          if ((buf[0] & 0x0f) === 8) continue;
+          let msg;
+          try { msg = JSON.parse(data.toString('utf8')); } catch { continue; }
+          if (msg.method === 'Page.getFrameTree') send({ id: msg.id, result: { frameTree: { frame: { id: 'f1' } } } });
+          else if (msg.method === 'Runtime.enable') {
+            send({ id: msg.id, result: {} });
+            send({ method: 'Runtime.executionContextCreated', params: { context: { uniqueId: 10, origin: 'http://127.0.0.1:4444', auxData: { isDefault: true, frameId: 'f1' } } } });
+          } else if (msg.method === 'Runtime.evaluate') {
+            const expr = msg.params.expression || '';
+            if (isSlow && expr.includes('touchBridge')) {
+              const t = setTimeout(() => { timersToClear.delete(t); send({ id: msg.id, result: { result: { value: null } } }); }, 2600);
+              timersToClear.add(t);
+              continue;
+            }
+            if (!isSlow && expr.includes('touchBridge')) {
+              healthyTouches++;
+              send({ id: msg.id, result: { result: { value: { instanceId: 'i1', viewRevision: 1, ready: true, wallpaperMountIntact: true, hasWebWallGl: false, conversationId: '', wallpaper: { wallpaperKey: '', sig: 's1' } } } } });
+            } else {
+              send({ id: msg.id, result: { result: { value: true } } });
+            }
+          }
+        }
+      });
+    });
+    await new Promise(r => wsServer.listen(0, '127.0.0.1', r));
+    const port = wsServer.address().port;
+    const pf = join(dir, 'iso-port');
+    writeFileSync(pf, String(port));
+    const stop = startRendererBridge({
+      portFile: pf,
+      composerOrigin: async () => ['http://127.0.0.1:4444'],
+      readPayload: async () => ({ prefs: { bgWallpaperEnabled: false }, sig: 's1', view: null, media: null }),
+      readColors: () => ({}),
+      updateColors: () => {},
+      forget: () => {},
+      onStatus: () => {},
+    });
+    try {
+      await new Promise(r => setTimeout(r, 2500));
+      assert.ok(healthyTouches >= 2, `Healthy window starved by stalled window: healthyTouches=${healthyTouches}`);
+    } finally {
+      for (const t of timersToClear) clearTimeout(t);
+      await stop();
+      for (const s of sockets) s.destroy();
+      wsServer.closeAllConnections?.();
+      await new Promise(r => wsServer.close(r));
+    }
   });
 
 } finally {

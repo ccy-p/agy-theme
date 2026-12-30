@@ -93,6 +93,8 @@ export function createVideoMediaServer() {
   const scenes = new Map();
   const sceneDirs = new Map();
   const active = new Map();
+  const leaseClients = new Set();
+  let leasesClosing = false;
   let fontsRoot = '';
   let server = null;
   let port = 0;
@@ -178,24 +180,48 @@ export function createVideoMediaServer() {
   function handleRequest(req, res) {
     const method = req.method || 'GET';
     const rawPath = String(req.url || '').split('?')[0];
+    const lease = /^\/lease\/([a-f0-9]{48})$/.exec(rawPath);
     const match = /^\/video\/([a-f0-9]{48})\/(wp-[a-zA-Z0-9_-]{1,56})(\.[a-z0-9]+)$/.exec(rawPath);
     const scene = /^\/scene\/([a-f0-9]{48})\/(wp-[a-zA-Z0-9_-]{1,56})\/([a-f0-9]{16})\/([\w.-]+)$/.exec(rawPath);
     const sceneDir = /^\/we-scene\/([a-f0-9]{48})\/(wp-[a-zA-Z0-9_-]{1,56})\/([a-f0-9]{16})\/(.+)$/.exec(rawPath);
     const assetsIndex = /^\/we-assets\/([a-f0-9]{48})$/.exec(rawPath);
     const assetsFont = /^\/we-assets\/([a-f0-9]{48})\/we\/fonts\/(.+)$/.exec(rawPath);
-    const matched = match || scene || sceneDir || assetsIndex || assetsFont;
+    const matched = lease || match || scene || sceneDir || assetsIndex || assetsFont;
     if (!matched || !safeTokenMatch(matched[1], token)) {
       res.writeHead(403).end();
       return;
     }
     if (method === 'OPTIONS') {
-      res.writeHead(204, corsHeaders());
+      res.writeHead(204, lease ? { ...corsHeaders(), 'Access-Control-Allow-Private-Network': 'true' } : corsHeaders());
       res.end();
       return;
     }
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, { Allow: 'GET, HEAD, OPTIONS' });
       res.end();
+      return;
+    }
+    if (lease) {
+      if (leasesClosing) { res.writeHead(503).end(); return; }
+      const leaseHeaders = {
+        ...corsHeaders(),
+        'Access-Control-Allow-Private-Network': 'true',
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (method === 'HEAD') {
+        res.writeHead(200, { ...leaseHeaders, 'Content-Length': '0' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { ...leaseHeaders, 'Connection': 'keep-alive' });
+      res.setTimeout?.(0);
+      req.socket?.setKeepAlive?.(true);
+      res.write(':ok\n\n');
+      leaseClients.add(res);
+      const drop = () => leaseClients.delete(res);
+      res.once('close', drop);
+      res.once('error', drop);
       return;
     }
     if (assetsIndex) {
@@ -346,7 +372,22 @@ export function createVideoMediaServer() {
     for (const [stream, key] of active) if (!id || key === id) stream.destroy();
   }
 
+  async function getLeaseUrl() {
+    if (leasesClosing) return '';
+    const p = await ensureStarted();
+    return p && !leasesClosing ? `http://127.0.0.1:${p}/lease/${token}` : '';
+  }
+
+  function endLeases() {
+    leasesClosing = true;
+    for (const res of leaseClients) {
+      try { res.end('event: shutdown\ndata: bye\n\n'); } catch { res.destroy(); }
+    }
+    leaseClients.clear();
+  }
+
   function stop() {
+    endLeases();
     unregister();
     token = randomBytes(24).toString('hex');
     if (server) {
@@ -359,5 +400,5 @@ export function createVideoMediaServer() {
     }
   }
 
-  return { register, registerScene, registerSceneDir, registerFontsRoot, unregister, stop, isRunning: () => Boolean(server && port > 0) };
+  return { register, registerScene, registerSceneDir, registerFontsRoot, getLeaseUrl, endLeases, unregister, stop, isRunning: () => Boolean(server && port > 0) };
 }

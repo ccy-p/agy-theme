@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bgWallpaperSignature, buildBgWallpaperView, createBgWallpaperStore } from './bg_wallpaper.mjs';
 import { createAvatarStore, createBubbleColorStore } from './bubble_colors.mjs';
@@ -10,6 +10,7 @@ import { createSettingsStore } from './settings.mjs';
 import { buildSidebar } from './sidebar.mjs';
 import { createSteamWallpaperScanner } from './steam_wallpapers.mjs';
 import { createThemeStudio } from './theme_studio.mjs';
+import { createUpdater } from './updater.mjs';
 import { createVideoMediaServer } from './video_server.mjs';
 import { scenePreferences } from './wallpaper_scenes.mjs';
 
@@ -46,7 +47,7 @@ export function renderPreferences(prefs) {
   };
 }
 
-export function createThemeService(dataDirectory = directory, { steamRoots } = {}) {
+export function createThemeService(dataDirectory = directory, { steamRoots, updaterOptions } = {}) {
   const settings = createSettingsStore(join(dataDirectory, 'settings.json'));
   const studio = createThemeStudio(settings, join(dataDirectory, 'themes.json'));
   const colors = createBubbleColorStore(join(dataDirectory, 'bubble-colors.json'));
@@ -54,6 +55,11 @@ export function createThemeService(dataDirectory = directory, { steamRoots } = {
   const steam = createSteamWallpaperScanner({ roots:steamRoots });
   const gallery = createBgWallpaperStore(dataDirectory, undefined, steam.getSceneSource);
   const video = createVideoMediaServer();
+  const updater = createUpdater({
+    pluginRoot: resolve(dirname(fileURLToPath(import.meta.url)), '../..'),
+    dataDirectory,
+    ...updaterOptions,
+  });
   const videos = new Map();
   const pendingUnregister = new Map();
   let tipDismissedThisRun = false;
@@ -132,7 +138,8 @@ export function createThemeService(dataDirectory = directory, { steamRoots } = {
     };
     const avatarAll = avatars.readAll();
     const avatarPayload = avatarAll.sig !== state.avatarSig ? { avatars: avatarAll } : {};
-    return { prefs, media:media || null, view, sig:bgWallpaperSignature(view), avatarSig: avatarAll.sig, ...avatarPayload };
+    const leaseUrl = await video.getLeaseUrl().catch(() => '');
+    return { prefs, media:media || null, view, sig:bgWallpaperSignature(view), avatarSig: avatarAll.sig, leaseUrl, ...avatarPayload };
   }
   function avatarApi(data = {}) {
     const action = data?.action || 'list';
@@ -150,9 +157,16 @@ export function createThemeService(dataDirectory = directory, { steamRoots } = {
     if (action === 'move-pair') return avatars.movePair(data.id, data.direction);
     return { ...avatars.readAll(), pairs: avatars.listPairs() };
   }
+  function updateApi(data = {}) {
+    const action = data?.action || 'info';
+    if (action === 'check') return updater.checkForUpdate();
+    if (action === 'apply') return updater.applyUpdate({ expectedTag: typeof data?.tagName === 'string' ? data.tagName : undefined });
+    return { ok: true, currentVersion: updater.getCurrentVersion() };
+  }
   const galleryApi = createGalleryRoutes(gallery, steam, studio, id => unregisterNow(id));
   return {
     status: () => status,
+    version: () => updater.getCurrentVersion(),
     settings: (data, context) => {
       if (data?.dismissTip === 'session') tipDismissedThisRun = true;
       else if (data?.dismissTip === 'forever') {
@@ -160,12 +174,14 @@ export function createThemeService(dataDirectory = directory, { steamRoots } = {
         settings.update({ wallpaperTipDismissed: true });
       }
       const prefs = data?.patch ? studio.update(context, data.patch) : studio.preferences(context);
-      return { prefs, status, showWallpaperTip: !tipDismissedThisRun && !settings.read().wallpaperTipDismissed };
+      return { prefs, status, pluginVersion: updater.getCurrentVersion(), showWallpaperTip: !tipDismissedThisRun && !settings.read().wallpaperTipDismissed };
     },
     avatarApi,
     galleryApi,
+    updateApi,
     theme: (data, context) => studio.handle({ ...data, ...context }),
     readPayload,
+    endLeases: () => video.endLeases(),
     stopVideo: () => {
       for (const timer of pendingUnregister.values()) clearTimeout(timer);
       pendingUnregister.clear();
@@ -186,12 +202,13 @@ export async function startPanel(service, env = process.env, loadSdk = () => imp
     conversationId:typeof data?.conversationId === 'string' ? data.conversationId : app.config?.conversationId,
     projectId:app.config?.projectId,
   });
-  app.page('/', buildSidebar);
+  app.page('/', () => buildSidebar({ version: service.version() }));
   app.api('/api/settings', data => service.settings(data, context(data)));
   app.api('/api/avatar', data => service.avatarApi(data));
   app.api('/api/theme-studio', data => service.theme(data, context(data)));
   app.api('/api/bg-wallpaper', data => service.galleryApi(data, context(data)));
   app.api('/api/steam-wallpapers', data => service.galleryApi(data, { ...context(data), steam:true }));
+  app.api('/api/update', data => service.updateApi(data));
   app.run();
   return app;
 }
@@ -207,6 +224,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const started = Date.now();
     let exitCode = 0;
     console.log('[agy-theme] Shutdown started:', signal);
+    service.endLeases();
     try {
       await stop();
     } catch {

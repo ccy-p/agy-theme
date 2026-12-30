@@ -1,7 +1,7 @@
 {
   "command": "node",
   "args": [
-    "server.mjs"
+    "bootstrap.cjs"
   ],
   "description": "Antigravity appearance, wallpapers and chat bubbles",
   "display_name": "agy-theme",

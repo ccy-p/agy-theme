@@ -1,8 +1,18 @@
+import { readFileSync } from 'node:fs';
 import { CHOICES, DEFAULT_SETTINGS, RANGES } from './settings.mjs';
 import { SIDEBAR_CSS } from './sidebar_styles.mjs';
 import { mountSteamPicker } from './steam_picker_ui.mjs';
 
-function mountSidebar(defaults, choices, ranges, mountSteamPicker) {
+function readPluginVersion() {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../plugin.json', import.meta.url), 'utf8'));
+    const raw = String(pkg?.version || '').trim().replace(/^v/i, '');
+    if (/^\d+\.\d+\.\d+/.test(raw)) return raw;
+  } catch {}
+  return '1.9.2';
+}
+
+function mountSidebar(defaults, choices, ranges, mountSteamPicker, pluginVersion) {
   const byId = id => document.getElementById(id);
   let prefs = defaults;
   let gallery = [];
@@ -36,11 +46,28 @@ function mountSidebar(defaults, choices, ranges, mountSteamPicker) {
     });
     if (!response.ok) throw Error('HTTP ' + response.status);
     const result = await response.json();
-    if (result.error) throw Error(({ window:'当前对话还未对应到唯一窗口',
-      missing:'请选择预设', invalid:'预设格式或字段无效', invalid_label:'请填写预设名称', limit:'数量已达上限', type:'不支持的图片格式',
-      size:'图片超过 8 MiB', not_found:'媒体文件不可用', scene_busy:'场景素材正在处理，请稍后重试', scene_property:'此场景属性或选项已失效',
-      scene_source:'Steam 场景来源不可用，请重新扫描并导入',
-      scene_failed:'场景导入失败或超时', scene_unsupported:'场景素材无法解码，且没有预览图' })[result.error] || result.error);
+    if (result.error) {
+      const msg = ({ window:'当前对话还未对应到唯一窗口',
+        missing:'请选择预设', invalid:'预设格式或字段无效', invalid_label:'请填写预设名称', limit:'数量已达上限', type:'不支持的图片格式',
+        size:'图片超过 8 MiB', not_found:'媒体文件不可用', scene_busy:'场景素材正在处理，请稍后重试', scene_property:'此场景属性或选项已失效',
+        scene_source:'Steam 场景来源不可用，请重新扫描并导入',
+        scene_failed:'场景导入失败或超时', scene_unsupported:'场景素材无法解码，且没有预览图',
+        update_busy:'正在执行更新，请稍候', already_latest:'当前已是最新版本', version_changed:'版本已变化，请重新检查更新',
+        manual_update_required:'此版本更新了启动文件，请从发布页下载并手动安装',
+        network:'连接 GitHub 失败，请检查网络或代理', rate_limited:'GitHub 请求受限，请稍后再试',
+        no_release:'暂无已发布的更新版本', invalid_source:'更新来源校验未通过，已中止',
+        invalid_zip:'更新包校验未通过，旧版本未被改动',
+        backup_failed:'创建旧版备份失败，已中止且未改动安装目录',
+        apply_failed:'写入更新失败，已自动恢复原版本',
+        rollback_incomplete:'更新与自动回滚未完全成功，请手动从备份目录恢复' })[result.error] || result.error;
+      const err = new Error(msg);
+      err.code = result.error;
+      err.rolledBack = result.rolledBack;
+      err.needsManualRecovery = Boolean(result.needsManualRecovery);
+      err.backupDir = typeof result.backupDir === 'string' ? result.backupDir : '';
+      err.detail = typeof result.detail === 'string' ? result.detail : '';
+      throw err;
+    }
     return result;
   };
   function action(work, onError) {
@@ -1609,9 +1636,167 @@ function mountSidebar(defaults, choices, ranges, mountSteamPicker) {
       }
     });
   };
+  const updateModal = byId('update-modal');
+  const checkUpdateBtn = byId('check-update-btn');
+  const updateApplyBtn = byId('update-apply');
+  const updateCloseBtn = byId('update-close');
+  const updateReleaseLink = byId('update-release-link');
+  const updateCopyLinkBtn = byId('update-copy-link');
+  const updateNotesEl = byId('update-notes');
+  const updateProgressEl = byId('update-progress');
+  const updateErrorEl = byId('update-error');
+  let pendingUpdateTag = '';
+  let pendingReleaseUrl = 'https://github.com/ccy-p/agy-theme/releases';
+  let updateInProgress = false;
+  function isSafeReleaseUrl(raw) {
+    try {
+      const u = new URL(String(raw || ''));
+      return u.protocol === 'https:' && u.port === '' && !u.username && !u.password &&
+        u.hostname.toLowerCase() === 'github.com' &&
+        u.pathname.toLowerCase().startsWith('/ccy-p/agy-theme/');
+    } catch {
+      return false;
+    }
+  }
+  function renderSafeReleaseNotes(rawNotes) {
+    const text = String(rawNotes || '').trim();
+    updateNotesEl.replaceChildren();
+    if (!text) {
+      const p = document.createElement('p');
+      p.className = 'update-note-line';
+      p.textContent = '此版本未填写更新说明。';
+      updateNotesEl.append(p);
+      return;
+    }
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^#{1,4}\s+/.test(line)) {
+        const h = document.createElement('h3');
+        h.className = 'update-note-heading';
+        h.textContent = line.replace(/^#{1,4}\s+/, '');
+        updateNotesEl.append(h);
+      } else if (/^[-*]\s+/.test(line)) {
+        const p = document.createElement('p');
+        p.className = 'update-note-bullet';
+        p.textContent = '• ' + line.replace(/^[-*]\s+/, '');
+        updateNotesEl.append(p);
+      } else {
+        const p = document.createElement('p');
+        p.className = 'update-note-line';
+        p.textContent = line;
+        updateNotesEl.append(p);
+      }
+    }
+  }
+  function resetUpdateModalButtons() {
+    updateInProgress = false;
+    updateApplyBtn.disabled = false;
+    updateApplyBtn.hidden = false;
+    updateApplyBtn.textContent = '一键更新';
+    updateCloseBtn.disabled = false;
+    updateCloseBtn.textContent = '稍后';
+    updateProgressEl.hidden = true;
+    updateProgressEl.textContent = '';
+    updateErrorEl.textContent = '';
+  }
+  if (checkUpdateBtn) {
+    checkUpdateBtn.onclick = async () => {
+      if (updateInProgress) return;
+      checkUpdateBtn.disabled = true;
+      checkUpdateBtn.textContent = '检查中…';
+      byId('status').textContent = '正在检查更新…';
+      try {
+        const res = await api('update', { action:'check' });
+        const curVer = String(res.currentVersion || pluginVersion || '').replace(/^v/i, '');
+        if (curVer) byId('plugin-version').textContent = 'v' + curVer;
+        if (res.hasUpdate) {
+          pendingUpdateTag = String(res.tagName || '');
+          resetUpdateModalButtons();
+          byId('update-modal-title').textContent = '发现新版本：' + (res.title || ('v' + res.latestVersion));
+          byId('update-ver-diff').textContent = 'v' + curVer + ' → v' + res.latestVersion;
+          const dateText = res.publishedAt ? String(res.publishedAt).slice(0, 10) : '';
+          byId('update-date').textContent = dateText ? '发布于 ' + dateText : '';
+          byId('update-date').hidden = !dateText;
+          renderSafeReleaseNotes(res.notes);
+          const safeUrl = isSafeReleaseUrl(res.htmlUrl)
+            ? res.htmlUrl : 'https://github.com/ccy-p/agy-theme/releases';
+          pendingReleaseUrl = safeUrl;
+          updateReleaseLink.href = safeUrl;
+          updateModal.showModal();
+          byId('status').textContent = '发现新版本 v' + res.latestVersion;
+        } else {
+          byId('status').textContent = '已是最新版 (v' + curVer + ')';
+        }
+      } catch (err) {
+        byId('status').textContent = err.message || '检查更新失败';
+      } finally {
+        checkUpdateBtn.disabled = false;
+        checkUpdateBtn.textContent = '检查更新';
+      }
+    };
+  }
+  if (updateCopyLinkBtn) {
+    updateCopyLinkBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(pendingReleaseUrl);
+        updateCopyLinkBtn.textContent = '已复制';
+        setTimeout(() => { updateCopyLinkBtn.textContent = '复制链接'; }, 1500);
+      } catch {
+        updateErrorEl.textContent = '发布页链接：' + pendingReleaseUrl;
+      }
+    };
+  }
+  if (updateCloseBtn) {
+    updateCloseBtn.onclick = () => {
+      if (!updateInProgress && updateModal.open) updateModal.close();
+    };
+  }
+  if (updateModal) {
+    updateModal.addEventListener('cancel', event => {
+      if (updateInProgress) event.preventDefault();
+    });
+  }
+  if (updateApplyBtn) {
+    updateApplyBtn.onclick = async () => {
+      if (updateInProgress || !pendingUpdateTag) return;
+      updateInProgress = true;
+      updateApplyBtn.disabled = true;
+      updateApplyBtn.textContent = '更新中…';
+      updateCloseBtn.disabled = true;
+      updateErrorEl.textContent = '';
+      updateProgressEl.hidden = false;
+      updateProgressEl.textContent = '正在备份旧版并下载更新包（用户配置与图库不受影响）…';
+      try {
+        const res = await api('update', { action:'apply', tagName:pendingUpdateTag });
+        updateInProgress = false;
+        updateApplyBtn.hidden = true;
+        updateCloseBtn.disabled = false;
+        updateCloseBtn.textContent = '知道了';
+        const verLabel = 'v' + String(res.updatedVersion || '').replace(/^v/i, '');
+        updateProgressEl.textContent = '已更新至 ' + verLabel + '（旧版已备份），请重启或重载 Antigravity 使新版本生效。';
+        byId('plugin-version').textContent = verLabel;
+        byId('status').textContent = '已更新至 ' + verLabel + '，请重启生效';
+      } catch (err) {
+        updateInProgress = false;
+        updateApplyBtn.disabled = false;
+        updateApplyBtn.textContent = '重试更新';
+        updateCloseBtn.disabled = false;
+        updateProgressEl.hidden = true;
+        if (err?.needsManualRecovery || err?.code === 'rollback_incomplete') {
+          updateErrorEl.textContent = '更新与自动回滚未完全成功，请勿继续重试，手动从备份目录恢复：' + (err.backupDir || '~/.gemini/config/agy-theme/update-backups/');
+        } else if (err?.rolledBack === true) {
+          updateErrorEl.textContent = (err.message || '更新失败') + (err.backupDir ? '（备份位置：' + err.backupDir + '）' : '');
+        } else {
+          updateErrorEl.textContent = '更新失败：' + (err?.message || '未知错误') + '，如异常请检查备份目录。';
+        }
+      }
+    };
+  }
   action(async () => {
     const result = await api('settings');
     prefs = result.prefs;
+    if (result.pluginVersion) byId('plugin-version').textContent = 'v' + String(result.pluginVersion).replace(/^v/i, '');
     byId('wallpaper-tip').hidden = !result.showWallpaperTip;
     await loadGallery();
     try {
@@ -1624,7 +1809,9 @@ function mountSidebar(defaults, choices, ranges, mountSteamPicker) {
   });
 }
 
-export function buildSidebar() {
+export function buildSidebar({ version } = {}) {
+  const activeVersion = String(version || readPluginVersion()).trim().replace(/^v/i, '') || '1.9.2';
+  const safeVersion = activeVersion.replace(/[^0-9A-Za-z.+-]/g, '');
   const fields = (id, title) => `<section class="setting-card"><h2>${title}</h2><div class="setting-fields" id="${id}"></div></section>`;
   const subcard = (id, title, group) => `<details class="setting-card setting-subcard" name="${group}"><summary>${title}</summary><div class="setting-fields" id="${id}"></div></details>`;
   const sidebarThemeSwatches = [
@@ -1638,7 +1825,13 @@ export function buildSidebar() {
   return `<!doctype html><html lang="zh-CN" data-sidebar-theme="violet" data-sidebar-finish="frost"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>agy-theme</title><style>${SIDEBAR_CSS}</style><script src="/preload.js"></script></head><body>
   <main class="panel">
-    <header class="panel-header"><h1>agy-theme</h1><span id="status" role="status"></span></header>
+    <header class="panel-header">
+      <div class="panel-header-bar">
+        <div class="panel-title-group"><h1>agy-theme</h1><span id="plugin-version" class="version-badge" title="当前插件版本">v${safeVersion}</span></div>
+        <button type="button" class="pv-launch-btn quiet header-update-btn" id="check-update-btn" aria-haspopup="dialog">检查更新</button>
+      </div>
+      <span id="status" role="status"></span>
+    </header>
     <aside id="wallpaper-tip" class="wallpaper-tip" role="note" aria-label="显示效果提示" hidden>
       <div class="wallpaper-tip-head">
         <span class="wallpaper-tip-title">⚠️ 显示效果提示</span>
@@ -1874,6 +2067,24 @@ export function buildSidebar() {
     </div>
     <p class="note" id="steam-hint">点击卡片导入。场景优先使用动态素材，网页壁纸使用预览图。</p>
   </dialog>
-  <script>(${mountSidebar.toString()})(${JSON.stringify(DEFAULT_SETTINGS)},${JSON.stringify(CHOICES)},${JSON.stringify(RANGES)},${mountSteamPicker.toString()});</script>
+  <dialog id="update-modal" class="wallpaper-remove-modal update-modal" aria-labelledby="update-modal-title">
+    <div class="update-modal-head">
+      <h2 id="update-modal-title">发现新版本</h2>
+      <div class="update-meta-row">
+        <span id="update-ver-diff" class="update-ver-pill"></span>
+        <span id="update-date" class="update-date" hidden></span>
+      </div>
+    </div>
+    <div id="update-notes" class="update-notes" role="region" aria-label="更新内容" tabindex="0"></div>
+    <p id="update-progress" class="note update-progress" role="status" aria-live="polite" hidden></p>
+    <p id="update-error" class="update-error" role="alert"></p>
+    <div class="studio-row update-modal-actions">
+      <button class="pv-launch-btn primary" id="update-apply" type="button">一键更新</button>
+      <a class="pv-launch-btn quiet update-release-link" id="update-release-link" href="https://github.com/ccy-p/agy-theme/releases" target="_blank" rel="noopener noreferrer">查看发布页</a>
+      <button class="pv-launch-btn quiet" id="update-copy-link" type="button">复制链接</button>
+      <button class="pv-launch-btn quiet" id="update-close" type="button" autofocus>稍后</button>
+    </div>
+  </dialog>
+  <script>(${mountSidebar.toString()})(${JSON.stringify(DEFAULT_SETTINGS)},${JSON.stringify(CHOICES)},${JSON.stringify(RANGES)},${mountSteamPicker.toString()},${JSON.stringify(safeVersion)});</script>
   </body></html>`;
 }
