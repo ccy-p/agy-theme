@@ -1,0 +1,54 @@
+# agy-theme
+
+面向 Antigravity 的外观美化插件（当前版本 `1.9.1`），提供动态/交互式壁纸、壁纸取色聊天气泡、自定义成对头像、输入框与胶囊玻璃材质及边缘环境特效。插件入口位于 Antigravity 辅助侧栏，不修改 `app.asar` 或官方插件。
+
+## 主要功能
+
+- **多源壁纸与智能轮换**：支持本地图片、原生 MP4/WebM 视频、播放列表轮换、白天/夜间（07:00–19:00）与低电量（≤ 25%）省电场景切换；手选壁纸优先于自动轮换。
+- **Wallpaper Engine Scene 交互壁纸（WebWallGL 3.5.1）**：直接读取本机创意工坊 `.pkg` 或松散场景目录，支持 WebGL2 渲染、Puppet Warp、着色器、粒子、SceneScript、动态图层属性（布尔/组合/滑块/颜色，优先中文标签）与 BGM 音轨；引擎未就绪、失败或超时时自动保持/回退至可用视频或静态封面，区分主动暂停与异常中断（聚焦/可见时单次自动恢复），快速切换绝无双音轨。
+- **Material 3 壁纸取色与统一气泡**：内置 `@material/material-color-utilities` 从壁纸自动提取配色（仅作用于聊天气泡）；统一「头像与聊天气泡」设置面板（中性底色、主题色、壁纸取色、固定色系、不透明度、圆角、双侧尾巴），0% 不透明度下仍保留边缘与文字可读性。
+- **成对头像与圆形裁切器**：内置 4 组成对预设头像（开箱即用，也可双击「预设头像」标题打开隐藏管理弹窗增删改与排序，修改保存在用户数据目录）；支持 40%–300% 缩放、拖动与透明留白圆形裁切。
+- **输入框与胶囊材质**：独立切换外框材质与玻璃效果（含液态玻璃），聊天滚动柔和延伸至输入框下方并保留 `mask-clip: no-clip` 避免遮挡固定控件点击；边缘环境特效（雪/雨/花瓣/萤火虫/星点）支持前后台切换自愈。
+- **导航优先与低开销**：显式管理页（插件/自动化/设置等）立即隐藏装饰层，聊天/欢迎路由空窗保留 180ms 防闪烁缓冲；切回聊天首帧完全让出给宿主渲染可读可滚页面，壁纸与特效随后平滑淡入并重放隐藏期间的最新设置；本机回环 HTTP 流服务支持 Range 206。
+- **便携预设与独立侧栏服务**：支持导入导出仅含便携外观字段的主题预设；侧栏与媒体服务运行在独立 `sidecar` 进程中。
+
+## 安装方式
+
+1. 将本仓库克隆或解压至 Antigravity 插件目录：
+
+   ```bash
+   git clone <repo-url> ~/.gemini/config/plugins/agy-theme
+   ```
+
+   Windows（PowerShell）对应路径通常为 `$env:USERPROFILE\.gemini\config\plugins\agy-theme`。
+
+2. 重启或重载 Antigravity。
+3. 在右侧辅助侧栏打开 **agy-theme** 即可使用。
+
+运行数据保存在 `~/.gemini/config/agy-theme/`（`settings.json`、`themes.json`、`bg-wallpapers/`、`preset-avatars/`），升级或重装插件目录不会覆盖用户偏好与图库。
+
+## 安全与信任提示
+
+- 本插件**不包含任何外部遥测或数据上传逻辑**；所有网络监听仅绑定本机回环地址 `127.0.0.1`。
+- 第三方 `webwallgl.global.min.js` 在宿主渲染上下文内通过轻量 JS 沙箱执行 Wallpaper Engine 壁纸自带的 **SceneScript**。JS 沙箱不等同于严格的安全隔离边界，**请仅导入你信任来源的 Scene 壁纸**。
+
+## 目录结构
+
+- `plugin.json` / `logo.svg`：插件发现清单与图标。
+- `sidecars/agy_theme/`：侧栏 UI、本地服务、宿主注入脚本、壁纸/气泡/材质/特效、Scene 运行时与第三方依赖（`vendor/`）。
+- `tests/`：服务与真实 Chrome 浏览器回归套件。
+
+## 运行回归测试
+
+```bash
+node tests/webwallgl_service.mjs
+python tests/webwallgl_browser.py
+```
+
+- 服务回归需要 **Node.js**（覆盖设置归一化、属性解析、音频运行时、场景挂载、字体缓存、Mock CDP 注入与 lease 清理等）。
+- 浏览器回归需要 **Python + Playwright + Pillow + 本机 Chrome**（覆盖导航首帧让出、流式去风暴、隐藏态重放、`mask-clip: no-clip`、双 rAF 切出、Scene 回退边界与侧栏 `<dialog>` 确认等）。
+
+## 许可与致谢
+
+- 本仓库主代码基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。
+- 第三方组件（`antigravity-Codex-Claude-effort-slider`、`agy-wallpaper-prism` / `dsh-wallpaper-engine`、`@material/material-color-utilities`、`webwallgl` 及其内嵌的 Mediabunny v1.56.0 MPL-2.0 与 AMD FidelityFX SDK v1.1.4 MIT）的许可说明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)，Apache 2.0 许可全文见 [LICENSES/APACHE-2.0.txt](LICENSES/APACHE-2.0.txt)。

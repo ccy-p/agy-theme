@@ -1,0 +1,14 @@
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak
+.venv/
+.env
+.env.*
+settings.json
+themes.json
+bg-wallpapers/

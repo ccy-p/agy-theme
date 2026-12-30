@@ -1,0 +1,28 @@
+{
+  "pairs": [
+    {
+      "id": "pair-my9ffcrj-d58980",
+      "label": "基米基米",
+      "userFile": "pair-my9ffcrj-d58980-user.webp",
+      "aiFile": "pair-my9ffcrj-d58980-ai.webp"
+    },
+    {
+      "id": "pair-my9fh7jy-dbbb5c",
+      "label": "大肥鱼",
+      "userFile": "pair-my9fh7jy-dbbb5c-user.webp",
+      "aiFile": "pair-my9fh7jy-dbbb5c-ai.webp"
+    },
+    {
+      "id": "pair-my9fk4yi-e19409",
+      "label": "！？龙龙？！",
+      "userFile": "pair-my9fk4yi-e19409-user.webp",
+      "aiFile": "pair-my9fk4yi-e19409-ai.webp"
+    },
+    {
+      "id": "pair-my9fkyo4-c1369f",
+      "label": "大小姐",
+      "userFile": "pair-my9fkyo4-c1369f-user.webp",
+      "aiFile": "pair-my9fkyo4-c1369f-ai.webp"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+plugin.json -text
+logo.svg -text
+sidecars/** -text
