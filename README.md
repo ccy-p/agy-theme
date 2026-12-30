@@ -14,16 +14,25 @@
 
 ## 安装方式
 
-1. 将本仓库克隆或解压至 Antigravity 插件目录：
+1. **方式一：Git 克隆（推荐）**
+
+   macOS / Linux：
 
    ```bash
-   git clone <repo-url> ~/.gemini/config/plugins/agy-theme
+   git clone https://github.com/ccy-p/agy-theme.git ~/.gemini/config/plugins/agy-theme
    ```
 
-   Windows（PowerShell）对应路径通常为 `$env:USERPROFILE\.gemini\config\plugins\agy-theme`。
+   Windows（PowerShell）：
 
-2. 重启或重载 Antigravity。
-3. 在右侧辅助侧栏打开 **agy-theme** 即可使用。
+   ```powershell
+   git clone https://github.com/ccy-p/agy-theme.git "$env:USERPROFILE\.gemini\config\plugins\agy-theme"
+   ```
+
+2. **方式二：下载 ZIP 压缩包**
+
+   在仓库主页点击 **`<> Code` → `Download ZIP`**（或前往 [Releases](https://github.com/ccy-p/agy-theme/releases) 下载对应版本），解压后放到插件目录 `~/.gemini/config/plugins/agy-theme/`，确认 `plugin.json` 直接位于该文件夹顶层（不要多套一层目录）。
+
+3. 重启或重载 Antigravity，在右侧辅助侧栏打开 **agy-theme** 即可使用。
 
 运行数据保存在 `~/.gemini/config/agy-theme/`（`settings.json`、`themes.json`、`bg-wallpapers/`、`preset-avatars/`），升级或重装插件目录不会覆盖用户偏好与图库。
 
