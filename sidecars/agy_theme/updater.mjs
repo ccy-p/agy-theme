@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { inflateRawSync } from 'node:zlib';
 import recovery from './bootstrap.cjs';
 
@@ -375,9 +375,15 @@ async function validateStagedPackage(stageDir, { pluginRoot, expectedVersion, cu
   }
   for (const filename of STABLE_FILES) {
     const rel = join(SIDECAR_DIR, filename);
-    if (!nodeFs.readFileSync(join(stageDir, rel)).equals(nodeFs.readFileSync(join(pluginRoot, rel)))) {
-      throw Object.assign(Error(`Update changes the stable launch file: ${filename}`), { code: 'manual_update_required' });
+    const installed = nodeFs.readFileSync(join(pluginRoot, rel));
+    if (nodeFs.readFileSync(join(stageDir, rel)).equals(installed)) continue;
+    if (filename === 'sidecar.json') {
+      // The tag zipball has `node`; installed Windows packages keep `node.exe`.
+      let manifest;
+      try { manifest = JSON.parse(installed.toString('utf8')); } catch { /* Require manual update. */ }
+      if (manifest?.command === 'node.exe' && isDeepStrictEqual({ ...manifest, command: 'node' }, sidecar)) continue;
     }
+    throw Object.assign(Error(`Update changes the stable launch file: ${filename}`), { code: 'manual_update_required' });
   }
 
   // Verify preset-avatars manifest entries exist on disk.

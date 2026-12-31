@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { bgWallpaperSignature, buildBgWallpaperView, createBgWallpaperStore } from './bg_wallpaper.mjs';
 import { createAvatarStore, createBubbleColorStore } from './bubble_colors.mjs';
 import { createGalleryRoutes } from './gallery_routes.mjs';
@@ -194,7 +194,18 @@ export function createThemeService(dataDirectory = directory, { steamRoots, upda
   };
 }
 
-export async function startPanel(service, env = process.env, loadSdk = () => import('sidecar_sdk')) {
+async function loadSidecarSdk() {
+  try {
+    return await import('sidecar_sdk');
+  } catch (error) {
+    const missingPackage = `Cannot find package 'sidecar_sdk' imported from ${fileURLToPath(import.meta.url)}`;
+    if (error?.code !== 'ERR_MODULE_NOT_FOUND' || error.message !== missingPackage) throw error;
+    const hostSdk = join(homedir(), '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk', 'index.mjs');
+    return import(pathToFileURL(hostSdk).href);
+  }
+}
+
+export async function startPanel(service, env = process.env, loadSdk = loadSidecarSdk) {
   if (!env.ANTIGRAVITY_SIDECAR_WEB_PORT || !env.ANTIGRAVITY_SIDECAR_UI_TOKEN?.trim()) return;
   const { SidecarApp } = await loadSdk();
   const app = new SidecarApp();

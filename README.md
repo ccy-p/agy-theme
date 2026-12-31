@@ -1,6 +1,6 @@
 # agy-theme
 
-面向 Antigravity 的外观美化插件（当前版本 `1.9.2`），提供动态/交互式壁纸、壁纸取色聊天气泡、自定义成对头像、输入框与胶囊玻璃材质及边缘环境特效。插件入口位于 Antigravity 辅助侧栏，不修改 `app.asar` 或官方插件。
+面向 Antigravity 的外观美化插件（当前版本 `1.9.3`），提供动态/交互式壁纸、壁纸取色聊天气泡、自定义成对头像、输入框与胶囊玻璃材质及边缘环境特效。插件入口位于 Antigravity 辅助侧栏，不修改 `app.asar` 或官方插件。
 
 ## 主要功能
 
@@ -30,9 +30,11 @@
    git clone https://github.com/ccy-p/agy-theme.git "$env:USERPROFILE\.gemini\config\plugins\agy-theme"
    ```
 
+   Windows 手动安装源码包时，可将 `sidecars/agy_theme/sidecar.json` 的 `"command": "node"` 改为 `"command": "node.exe"`。新版一键更新会保留这个设置。若已在 v1.9.2 手改启动清单，请先手动安装新版 Windows 包一次，旧版更新器会拒绝清单差异。
+
 2. **方式二：下载 ZIP 压缩包**
 
-   在仓库主页点击 **`<> Code` → `Download ZIP`**（或前往 [Releases](https://github.com/ccy-p/agy-theme/releases) 下载对应版本），解压后放到插件目录 `~/.gemini/config/plugins/agy-theme/`，确认 `plugin.json` 直接位于该文件夹顶层（不要多套一层目录）。
+   在 [Releases](https://github.com/ccy-p/agy-theme/releases/latest) 下载对应安装包。Windows（含中文用户目录）选 `agy-theme-v1.9.3-windows.zip`，macOS / Linux 选 `agy-theme-v1.9.3-macos-linux.zip`。Windows 需要能在 `PATH` 中找到 `node.exe`。解压后将 `agy-theme` 文件夹放到 `~/.gemini/config/plugins/`，确认 `plugin.json` 在插件目录顶层。
 
 3. 重启或重载 Antigravity，在右侧辅助侧栏打开 **agy-theme** 即可使用。
 
@@ -49,11 +51,14 @@
 - `sidecars/agy_theme/`：侧栏 UI、本地服务、宿主注入脚本、壁纸/气泡/材质/特效、Scene 运行时与第三方依赖（`vendor/`）。
 - `tests/`：服务与真实 Chrome 浏览器回归套件。
 
+从仓库根目录运行 `python scripts/build_release.py . ../dist` 可以生成两个安装包。插件内的一键更新仍下载对应标签的源码 ZIP。
+
 ## 运行回归测试
 
 ```bash
 node tests/webwallgl_service.mjs
 python tests/webwallgl_browser.py
+python tests/webwallgl_release.py
 ```
 
 - 服务回归需要 **Node.js**（覆盖设置归一化、属性解析、音频运行时、场景挂载、字体缓存、Mock CDP 注入与 lease 清理等）。

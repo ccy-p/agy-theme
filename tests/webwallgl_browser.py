@@ -1,4 +1,4 @@
-"""Browser regression suite for agy-theme v1.9.2 (WebWallGL)."""
+"""Browser regression suite for the agy-theme plugin."""
 import json
 import subprocess
 from io import BytesIO
@@ -905,7 +905,8 @@ def test_sidebar_dialogs_and_layout(browser, bundles):
       }};
     """)
     page.goto("http://127.0.0.1:49889/")
-    assert page.locator("#plugin-version").inner_text().strip() == "v1.9.2"
+    version = json.loads((PLUGIN / "plugin.json").read_bytes())["version"]
+    assert page.locator("#plugin-version").inner_text().strip() == f"v{version}"
     page.locator("#check-update-btn").click()
     page.wait_for_timeout(120)
     assert not page.locator("#update-modal").evaluate("el => el.open")

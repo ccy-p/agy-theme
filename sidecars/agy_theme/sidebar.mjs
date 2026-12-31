@@ -9,7 +9,7 @@ function readPluginVersion() {
     const raw = String(pkg?.version || '').trim().replace(/^v/i, '');
     if (/^\d+\.\d+\.\d+/.test(raw)) return raw;
   } catch {}
-  return '1.9.2';
+  return '1.9.3';
 }
 
 function mountSidebar(defaults, choices, ranges, mountSteamPicker, pluginVersion) {
@@ -1810,7 +1810,7 @@ function mountSidebar(defaults, choices, ranges, mountSteamPicker, pluginVersion
 }
 
 export function buildSidebar({ version } = {}) {
-  const activeVersion = String(version || readPluginVersion()).trim().replace(/^v/i, '') || '1.9.2';
+  const activeVersion = String(version || readPluginVersion()).trim().replace(/^v/i, '') || '1.9.3';
   const safeVersion = activeVersion.replace(/[^0-9A-Za-z.+-]/g, '');
   const fields = (id, title) => `<section class="setting-card"><h2>${title}</h2><div class="setting-fields" id="${id}"></div></section>`;
   const subcard = (id, title, group) => `<details class="setting-card setting-subcard" name="${group}"><summary>${title}</summary><div class="setting-fields" id="${id}"></div></details>`;

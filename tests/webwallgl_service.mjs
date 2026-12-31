@@ -1,9 +1,11 @@
-// Regression suite for agy-theme v1.9.2 (WebWallGL).
+// Regression suite for the agy-theme plugin.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 const pluginRoot = resolve(import.meta.dirname, '..');
@@ -44,6 +46,42 @@ const test = async (name, fn) => {
 
 const dir = mkdtempSync(join(tmpdir(), 'agy-webwallgl-test-'));
 try {
+  await test('sidecar SDK loads normally, falls back for a missing bare package and propagates SDK errors', () => {
+    const root = join(dir, 'sdk-测试 space');
+    const sidecar = join(root, 'sidecar');
+    cpSync(modDir, sidecar, { recursive: true });
+    const host = join(root, '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk');
+    const local = join(sidecar, 'node_modules', 'sidecar_sdk');
+    mkdirSync(host, { recursive: true });
+    const fakeSdk = source => `export class SidecarApp {
+      source = '${source}'; page() {} api() {} run() {}
+    }`;
+    writeFileSync(join(host, 'index.mjs'), fakeSdk('host'));
+
+    const runPanel = expression => {
+      const env = { ...process.env, HOME: root, USERPROFILE: root };
+      delete env.NODE_OPTIONS;
+      delete env.NODE_PATH;
+      execFileSync(process.execPath, ['--input-type=module', '-e', `
+        import assert from 'node:assert/strict';
+        import { startPanel } from ${JSON.stringify(pathToFileURL(join(sidecar, 'server.mjs')).href)};
+        const start = () => startPanel({}, { ANTIGRAVITY_SIDECAR_WEB_PORT: '1', ANTIGRAVITY_SIDECAR_UI_TOKEN: 'test' });
+        ${expression}
+      `], { cwd: sidecar, env, windowsHide: true });
+    };
+    runPanel("assert.equal((await start()).source, 'host');");
+
+    mkdirSync(local, { recursive: true });
+    writeFileSync(join(local, 'package.json'), '{"name":"sidecar_sdk","exports":"./index.mjs"}');
+    writeFileSync(join(local, 'index.mjs'), fakeSdk('local'));
+    runPanel("assert.equal((await start()).source, 'local');");
+    writeFileSync(join(local, 'index.mjs'), "import './missing-sdk-dependency.mjs';");
+    runPanel(`await assert.rejects(start, error => error.code === 'ERR_MODULE_NOT_FOUND' &&
+      error.message.includes('missing-sdk-dependency.mjs'));`);
+    writeFileSync(join(local, 'index.mjs'), "throw new Error('SDK initialization failed');");
+    runPanel("await assert.rejects(start, /SDK initialization failed/);");
+  });
+
   // 1. Settings normalization & unified bubble preferences
   await test('settings legacy aliases & unified bubble preferences', () => {
     const n = normalizeSettings({ glassMode: 'liquid2', composerMaterial: 'acrylic2', bgScenePost: 'low', bgBlur: 6 });
@@ -552,8 +590,8 @@ try {
     assert.throws(() => extractZipSafely(buildZip([['root/ok.txt', 'hi']], { badCrc: true }), join(dir, 'z4')), /CRC-32/);
     assert.throws(() => extractZipSafely(buildZip([['root/enc.txt', 'hi']], { flags: 1 }), join(dir, 'z5')), /Encrypted/);
 
-    // Build complete real plugin tree entries from active pluginRoot (skip repo-only metadata)
-    const SKIP_TOP = new Set(['.git', 'tests', 'node_modules', '__pycache__', '.gitignore', '.gitattributes']);
+    // Build complete real plugin tree entries from active pluginRoot (skip repo-only metadata).
+    const SKIP_TOP = new Set(['.git', 'tests', 'scripts', 'node_modules', '__pycache__', '.gitignore', '.gitattributes']);
     const collectTree = (base, cur = base, out = []) => {
       for (const e of readdirSync(cur, { withFileTypes: true })) {
         if (cur === base && SKIP_TOP.has(e.name)) continue;
@@ -597,6 +635,7 @@ try {
           published_at: '2026-12-30T03:00:00Z',
           html_url: `https://github.com/ccy-p/agy-theme/releases/tag/${releaseTag}`,
           zipball_url: `http://127.0.0.1:${port}/zipball`,
+          assets: [{ name: 'agy-theme-v1.9.3-windows.zip', browser_download_url: `http://127.0.0.1:${port}/windows.zip` }],
           body: '### 新特性\n- 修复停用延迟',
         }));
         return;
@@ -619,7 +658,8 @@ try {
         for (const [rel, buf] of baseEntries) {
           const dst = join(fakePlugin, ...rel.split('/'));
           mkdirSync(join(dst, '..'), { recursive: true });
-          writeFileSync(dst, buf);
+          const content = rel === 'plugin.json' ? JSON.stringify({ ...JSON.parse(buf), version: '1.9.2' }) : buf;
+          writeFileSync(dst, content);
         }
         writeFileSync(join(fakeData, 'settings.json'), '{"keepMe":true}');
         return { fakePlugin, fakeData };
@@ -653,6 +693,22 @@ try {
       assert.equal(JSON.parse(readFileSync(join(instA.fakePlugin, 'plugin.json'), 'utf8')).version, '1.9.3');
       assert.equal(JSON.parse(readFileSync(join(applied.backupDir, 'plugin.json'), 'utf8')).version, '1.9.2');
       assert.equal(readFileSync(join(instA.fakeData, 'settings.json'), 'utf8'), '{"keepMe":true}');
+
+      const windows = seedFakeInstall('windows-launch');
+      const windowsSidecar = join(windows.fakePlugin, 'sidecars/agy_theme/sidecar.json');
+      const manifest = JSON.parse(readFileSync(windowsSidecar, 'utf8'));
+      manifest.command = 'node.exe';
+      const windowsUpdater = createUpdater({ pluginRoot: windows.fakePlugin, dataDirectory: windows.fakeData,
+        apiUrl: `http://127.0.0.1:${port}/latest`, allowLoopback: true });
+      writeFileSync(windowsSidecar, JSON.stringify({ ...manifest, args: ['other.cjs'] }));
+      const altered = await windowsUpdater.applyUpdate({ expectedTag: 'v1.9.3' });
+      assert.equal(altered.error, 'manual_update_required');
+      assert.equal(JSON.parse(readFileSync(join(windows.fakePlugin, 'plugin.json'), 'utf8')).version, '1.9.2');
+      const windowsManifest = JSON.stringify(manifest, null, 2) + '\n';
+      writeFileSync(windowsSidecar, windowsManifest);
+      const windowsApplied = await windowsUpdater.applyUpdate({ expectedTag: 'v1.9.3' });
+      assert.equal(windowsApplied.updatedVersion, '1.9.3');
+      assert.equal(readFileSync(windowsSidecar, 'utf8'), windowsManifest);
 
       // (e) Fault injection: backup failure -> backup_failed, live untouched
       const instB = seedFakeInstall('bakfail');
